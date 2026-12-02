@@ -70,7 +70,7 @@ enum {
   PG_ABOUT
 };
 enum { NET_NONE = 0, NET_PACK, NET_MAP, NET_FIND, NET_LAUNCH, NET_ISS, NET_OTA };
-enum { MAP_SAT = 0, MAP_CLOUD, MAP_STORM };
+enum { MAP_SAT = 0, MAP_STORM };
 
 struct PlaceHit {
   char label[40];
@@ -424,6 +424,18 @@ void ch422Bit(int bit, bool on) {
   Wire.endTransmission();
 }
 
+void lcdResetPulse() {
+  ch422Bit(EXIO_LCD_RST, false);
+  delay(20);
+  ch422Bit(EXIO_LCD_RST, true);
+  delay(120);
+}
+
+void settlePanel() {
+  lcdResetPulse();
+  lcdResetPulse();
+}
+
 void boardIoBegin() {
   Wire.begin(TOUCH_SDA, TOUCH_SCL);
   ch422Write(CH422_WR_SET, 0x01);
@@ -437,10 +449,7 @@ void boardIoBegin() {
   ch422Bit(EXIO_TP_RST, true);
   delay(50);
   pinMode(TOUCH_INT, INPUT);
-  ch422Bit(EXIO_LCD_RST, false);
-  delay(20);
-  ch422Bit(EXIO_LCD_RST, true);
-  delay(120);
+  settlePanel();
 }
 
 volatile int blDuty = 10;
@@ -1327,14 +1336,12 @@ void drawRadar() {
   gfx->fillScreen(COL_BG);
   chip(8, 8, 120, 36, "< BACK", false);
   chip(140, 8, 140, 36, "SAT", mapKind == MAP_SAT);
-  chip(292, 8, 160, 36, "CLOUDS", mapKind == MAP_CLOUD);
   chip(464, 8, 160, 36, "STORM", mapKind == MAP_STORM);
   chip(652, 8, 140, 36, "HOME", true);
   gfx->fillRect(0, 52, PW, PH - 52, WELL);
   gfx->setTextColor(INK, WELL);
   gfx->setTextSize(2);
-  centre(mapKind == MAP_STORM ? "loading storm picture" : (mapKind == MAP_CLOUD ? "loading cloud picture" : "loading satellite"),
-         400, 220);
+  centre(mapKind == MAP_STORM ? "loading storm picture" : "loading satellite", 400, 220);
 }
 
 void paintMapNote() {
@@ -1344,32 +1351,6 @@ void paintMapNote() {
   gfx->setTextSize(2);
   gfx->setCursor(28, 74);
   gfx->print(placeSet ? placeName : "SET PLACE");
-}
-
-bool cloudBright(uint16_t p) {
-  int r = ((p >> 11) & 31) * 8;
-  int g = ((p >> 5) & 63) * 4;
-  int b = (p & 31) * 8;
-  if (b > r + 25 && b > g + 10) return false;
-  if (r > 140 && g > 140 && b > 140) return true;
-  if (r > 110 && b > 90 && r > g + 15) return true;
-  return false;
-}
-
-bool cloudOverPlot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
-  if (!gfx || !bitmap || y >= jpgClipY) return 1;
-  for (uint16_t j = 0; j < h; j++) {
-    int yy = y + j;
-    if (yy < 0 || yy >= jpgClipY) continue;
-    uint16_t i = 0;
-    while (i < w) {
-      while (i < w && (x + i < 0 || x + i >= PW || !cloudBright(bitmap[j * w + i]))) i++;
-      uint16_t start = i;
-      while (i < w && x + i >= 0 && x + i < PW && cloudBright(bitmap[j * w + i])) i++;
-      if (i > start) gfx->draw16bitRGBBitmap(x + start, yy, bitmap + j * w + start, i - start, 1);
-    }
-  }
-  return 1;
 }
 
 bool jpgPlot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
@@ -2114,8 +2095,6 @@ void drawSet() {
   chip(160, 196, 180, 40, "ON", showTide);
   chip(360, 196, 180, 40, "OFF", !showTide);
   chip(160, 240, 500, 52, "FACTORY RESET", false);
-  gfx->setTextColor(COL_MID, COL_BG);
-  centre("clears this desk only", 400, 310);
   chip(160, 360, 500, 52, "WIFI", false);
   gfx->setTextColor(COL_MID, COL_BG);
   gfx->setCursor(40, 436);
@@ -2281,6 +2260,7 @@ void drawPlace() {
   gfx->setTextSize(2);
   gfx->setCursor(28, 62);
   gfx->print(placeQuery[0] ? placeQuery : "city or ZIP");
+  chip(648, 54, 124, 36, "CLEAR", false);
   chip(8, 100, 56, 88, "<", false);
   chip(736, 100, 56, 88, ">", false);
   if (!nHits) {
@@ -2318,6 +2298,36 @@ void noteHttp(HTTPClient &http) {
   http.setUserAgent("SkyWeather/1.0 (desk display)");
 }
 
+class HttpCap : public Stream {
+ public:
+  char *dst;
+  int cap;
+  int got;
+  int paced;
+  HttpCap(char *d, int c) : dst(d), cap(c), got(0), paced(0) {}
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  size_t write(uint8_t b) override {
+    uint8_t t = b;
+    return write(&t, 1);
+  }
+  size_t write(const uint8_t *buf, size_t size) override {
+    size_t room = (got < cap - 1) ? (size_t)(cap - 1 - got) : 0;
+    size_t keep = size < room ? size : room;
+    if (keep) {
+      memcpy(dst + got, buf, keep);
+      got += (int)keep;
+    }
+    paced += (int)size;
+    while (paced >= 1024) {
+      paced -= 1024;
+      delay(1);
+    }
+    return size;
+  }
+};
+
 bool httpGetBuf(const char *url, char *body, int cap, const char *accept) {
   body[0] = 0;
   if (WiFi.status() != WL_CONNECTED || cap < 8) return false;
@@ -2331,24 +2341,10 @@ bool httpGetBuf(const char *url, char *body, int cap, const char *accept) {
     if (accept) http.addHeader("Accept", accept);
     int code = http.GET();
     if (code == 200) {
-      int got = 0;
-      uint32_t t0 = millis();
-      while (got < cap - 1 && millis() - t0 < (uint32_t)httpWaitMs) {
-        int n = http.getStream().available();
-        if (n > 0) {
-          if (n > 1024) n = 1024;
-          if (got + n > cap - 1) n = cap - 1 - got;
-          int r = http.getStream().readBytes(body + got, n);
-          if (r <= 0) break;
-          got += r;
-          delay(1);
-          continue;
-        }
-        if (!http.connected()) break;
-        delay(2);
-      }
-      body[got] = 0;
-      ok = got > 8 || (got > 0 && accept && !strcmp(accept, "text/plain"));
+      HttpCap sink(body, cap);
+      http.writeToStream(&sink);
+      body[sink.got] = 0;
+      ok = sink.got > 8 || (sink.got > 0 && accept && !strcmp(accept, "text/plain"));
     }
     http.end();
   }
@@ -3499,19 +3495,6 @@ void pullMap() {
     mapHold = buf;
     mapHoldLen = len;
   }
-  if (mapKind == MAP_CLOUD && !mapFail) {
-    snprintf(url, sizeof(url),
-             "https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap"
-             "&VERSION=1.1.1&LAYERS=GOES-East_ABI_GeoColor&FORMAT=image/jpeg&SRS=EPSG:4326"
-             "&BBOX=%.4f,%.4f,%.4f,%.4f&WIDTH=800&HEIGHT=420",
-             placeLon - padLon, placeLat - padLat, placeLon + padLon, placeLat + padLat);
-    uint8_t *layer = nullptr;
-    int layerLen = 0;
-    if (httpGetBin(url, &layer, &layerLen) && layer) {
-      mapRadar = layer;
-      mapRadarLen = layerLen;
-    }
-  }
   if (mapKind == MAP_STORM && !mapFail) {
     snprintf(url, sizeof(url),
              "https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi?SERVICE=WMS&VERSION=1.1.1"
@@ -3581,30 +3564,6 @@ bool mapSheetPlot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap
       int xx = x + i;
       if (xx < 0 || xx >= 800) continue;
       uint16_t p = bitmap[j * w + i];
-      if (mapStamp == 1) {
-        int r = ((p >> 11) & 31) * 8;
-        int g = ((p >> 5) & 63) * 4;
-        int b = (p & 31) * 8;
-        int mx = r;
-        int mn = r;
-        if (g > mx) mx = g;
-        if (b > mx) mx = b;
-        if (g < mn) mn = g;
-        if (b < mn) mn = b;
-        if (mn <= 150 || mx - mn >= 45) continue;
-        int a = mn - 150;
-        if (a < 37) a = 37;
-        if (a > 89) a = 89;
-        uint16_t base = mapSheet[yy * 800 + xx];
-        int br = ((base >> 11) & 31) * 8;
-        int bg = ((base >> 5) & 63) * 4;
-        int bb = (base & 31) * 8;
-        int rr = (br * (105 - a) + 245 * a) / 105;
-        int gg = (bg * (105 - a) + 245 * a) / 105;
-        int bw = (bb * (105 - a) + 250 * a) / 105;
-        mapSheet[yy * 800 + xx] = (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bw >> 3));
-        continue;
-      }
       if (mapStamp == 2 && !radarColor(p)) continue;
       mapSheet[yy * 800 + xx] = p;
     }
@@ -3659,10 +3618,6 @@ void showMap() {
     TJpgDec.setCallback(mapSheetPlot);
     TJpgDec.setSwapBytes(false);
     rc = TJpgDec.drawJpg(0, 0, mapHold, mapHoldLen);
-    if (rc == 0 && mapKind == MAP_CLOUD && mapRadar && mapRadarLen > 400) {
-      mapStamp = 1;
-      TJpgDec.drawJpg(0, 0, mapRadar, mapRadarLen);
-    }
     if (rc == 0 && mapKind == MAP_STORM && mapRadar && mapRadarLen > 400) {
       mapStamp = 2;
       TJpgDec.drawJpg(0, 0, mapRadar, mapRadarLen);
@@ -3675,11 +3630,6 @@ void showMap() {
     TJpgDec.setCallback(jpgPlot);
     TJpgDec.setSwapBytes(false);
     rc = TJpgDec.drawJpg(jpgOx, jpgOy, mapHold, mapHoldLen);
-    if (rc == 0 && mapKind == MAP_CLOUD && mapRadar && mapRadarLen > 400) {
-      TJpgDec.setCallback(cloudOverPlot);
-      TJpgDec.drawJpg(jpgOx, jpgOy, mapRadar, mapRadarLen);
-      TJpgDec.setCallback(jpgPlot);
-    }
     if (rc == 0 && mapKind == MAP_STORM && mapRadar && mapRadarLen > 400) {
       TJpgDec.setCallback(radarPlot);
       TJpgDec.drawJpg(jpgOx, jpgOy, mapRadar, mapRadarLen);
@@ -4568,6 +4518,7 @@ void choosePlace(int idx) {
   pressHpa = 0;
   strlcpy(alertNote, "waiting", sizeof(alertNote));
   savePrefs();
+  settlePanel();
   drawHome();
   askNet(NET_PACK);
 }
@@ -4745,7 +4696,6 @@ void onTap(int x, int y) {
     }
     int next = -1;
     if (hit(x, y, 140, 8, 280, 44)) next = MAP_SAT;
-    else if (hit(x, y, 292, 8, 452, 44)) next = MAP_CLOUD;
     else if (hit(x, y, 464, 8, 624, 44)) next = MAP_STORM;
     if (next >= 0 && next != mapKind) {
       mapKind = next;
@@ -4764,6 +4714,11 @@ void onTap(int x, int y) {
       drawPlace();
       dlBurst = 1;
       askNet(NET_FIND);
+      return;
+    }
+    if (hit(x, y, 648, 54, 772, 90)) {
+      placeQuery[0] = 0;
+      drawPlace();
       return;
     }
     if (hit(x, y, 8, 100, 64, 188)) {
@@ -4839,6 +4794,7 @@ void onTap(int x, int y) {
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000) delay(50);
     wifiOk = WiFi.status() == WL_CONNECTED;
+    settlePanel();
     if (wifiOk) {
       configTime(0, 0, "pool.ntp.org", "time.nist.gov");
       applyPlaceTz();
@@ -4919,6 +4875,8 @@ void connectWifi() {
   loadPrefs();
   if (!wifiSsid[0]) {
     drawWifi();
+    settlePanel();
+    drawWifi();
     return;
   }
   gfx->fillScreen(COL_BG);
@@ -4931,6 +4889,7 @@ void connectWifi() {
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(50);
   wifiOk = WiFi.status() == WL_CONNECTED;
+  settlePanel();
   drawHome();
   if (!wifiOk) return;
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
